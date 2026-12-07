@@ -6,6 +6,7 @@
 # Non-interactive:  FLEET_DOMAIN=fleet.example.com CADDY_TLS=you@example.com \
 #                   [FLEET_LICENSE_KEY=...] \
 #                   ADMIN_EMAIL=... ADMIN_PASSWORD=... ./setup.sh --yes
+#                   (--yes also accepts the license terms)
 set -euo pipefail
 export FLEET_NO_BUILD="${FLEET_NO_BUILD:-1}"   # public repo: pull the published images
 cd "$(dirname "$0")"
@@ -27,6 +28,15 @@ ask() { # ask VAR "prompt" [default] [secret]
   [ -n "$val" ] || die "$var is required"
   printf -v "$var" '%s' "$val"
 }
+
+# License terms: a paid key → the ServerKeel License Agreement; no key → the Free edition terms.
+TERMS="https://serverkeel.com/license/ (no key: the Free edition terms, EULA.md in github.com/denny-bold/serverkeel)"
+if [ "$YES" -eq 1 ]; then
+  say "--yes: you accept the license terms at $TERMS"
+else
+  read -r -p "Do you accept the license terms at $TERMS? [y/N] " ok </dev/tty
+  case "$ok" in [Yy]*) ;; *) die "the license terms must be accepted to install" ;; esac
+fi
 
 command -v docker >/dev/null || die "docker is not installed"
 docker compose version >/dev/null 2>&1 || die "docker compose v2 is required"
