@@ -1,0 +1,185 @@
+# Fleet Console — production stack. One domain, one certificate:
+#   https://FLEET_DOMAIN        -> panel (Laravel + Inertia/React)
+#   wss://FLEET_DOMAIN/ws/terminal -> gateway :7444 (browser terminal)
+#   FLEET_DOMAIN:443 (gRPC)     -> gateway (agents dial this)
+# Logs from every server are kept in VictoriaLogs (internal network only).
+#
+# First run:  ./setup.sh        (writes .env, pulls the images, migrates, creates the owner)
+# Day to day: docker compose up -d | docker compose logs -f | ./backup.sh
+name: fleet
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "5" }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fleet
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./setup.sh}
+      POSTGRES_DB: fleet
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet -d fleet"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [backend]
+    logging: *logging
+
+  panel:
+    image: ${FLEET_PANEL_IMAGE:-ghcr.io/denny-bold/fleet-panel:latest}
+    restart: unless-stopped
+    # Ping checks: the console's user (www-data, gid 82) may send ping without root.
+    sysctls: &ping-sysctl
+      net.ipv4.ping_group_range: "82 82"
+    environment: &panel-env
+      APP_NAME: ServerKeel
+      APP_KEY: ${APP_KEY:?run ./setup.sh}
+      APP_URL: ${FLEET_PUBLIC_URL:?run ./setup.sh}
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: fleet
+      DB_USERNAME: fleet
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      SESSION_DRIVER: database
+      SESSION_SECURE_COOKIE: "true"
+      CACHE_STORE: database
+      QUEUE_CONNECTION: database
+      # Empty = the Free edition (1 server). Paste a key here or in Settings › License to unlock more.
+      FLEET_LICENSE_KEY: ${FLEET_LICENSE_KEY:-}
+      FLEET_LICENSE_PUBKEY: ${FLEET_LICENSE_PUBKEY:-xCpO6iqD-x1h5muNLIr9OnVetWjGLh8cKGPvVcCoz6k}
+      # Daily license check-in (renewals, revocation). Set to empty to turn it off.
+      FLEET_LICENSE_SERVER: ${FLEET_LICENSE_SERVER-https://store.serverkeel.com}
+      FLEET_DOCS_URL: ${FLEET_DOCS_URL:-https://serverkeel.com/docs}
+      FLEET_INSTALL_SECRET: ${FLEET_INSTALL_SECRET:?}
+      FLEET_PUBLIC_URL: ${FLEET_PUBLIC_URL}
+      FLEET_GATEWAY_ADDRESS: ${FLEET_GATEWAY_ADDRESS:?}
+      FLEET_DISPLAY_TIMEZONE: ${FLEET_DISPLAY_TIMEZONE:-America/New_York}
+      FLEET_TERMINAL_REQUIRES_MFA: ${FLEET_TERMINAL_REQUIRES_MFA:-true}
+      FLEET_VAULT_IDLE_MINUTES: ${FLEET_VAULT_IDLE_MINUTES:-15}
+      FLEET_LOGS_URL: http://victorialogs:9428
+      # Outgoing mail, for email notification channels (log alerts).
+      MAIL_MAILER: ${MAIL_MAILER:-log}
+      MAIL_SCHEME: ${MAIL_SCHEME:-}
+      MAIL_HOST: ${MAIL_HOST:-}
+      MAIL_PORT: ${MAIL_PORT:-587}
+      MAIL_USERNAME: ${MAIL_USERNAME:-}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+      MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:-fleet@localhost}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-Fleet Console}
+    volumes:
+      - panel-storage:/app/panel/storage
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [backend, edge]
+    logging: *logging
+
+  # Runs the panel's scheduled work (log alerts, every minute). Same image and
+  # settings as the panel; it serves nothing.
+  scheduler:
+    image: ${FLEET_PANEL_IMAGE:-ghcr.io/denny-bold/fleet-panel:latest}
+    restart: unless-stopped
+    sysctls: *ping-sysctl
+    command: ["php", "artisan", "schedule:work"]
+    environment:
+      <<: *panel-env
+      RUN_MIGRATIONS: "0"
+      FLEET_ROLE: scheduler
+    volumes:
+      - panel-storage:/app/panel/storage
+    depends_on:
+      panel: { condition: service_healthy }   # migrations done
+    healthcheck:
+      test: ["CMD", "php", "artisan", "fleet:alerts", "--health"]
+      interval: 60s
+      timeout: 20s
+      start_period: 120s
+      retries: 3
+    networks: [backend, edge]   # edge: webhooks and SMTP go out
+    logging: *logging
+
+  gateway:
+    image: ${FLEET_GATEWAY_IMAGE:-ghcr.io/denny-bold/fleet-gateway:latest}
+    restart: unless-stopped
+    environment:
+      # POSTGRES_PASSWORD is hex (setup.sh), so it is URL-safe here.
+      FLEET_DATABASE_URL: postgres://fleet:${POSTGRES_PASSWORD}@postgres:5432/fleet?sslmode=disable
+      FLEET_LICENSE_KEY: ${FLEET_LICENSE_KEY:-}
+      FLEET_LICENSE_PUBKEY: ${FLEET_LICENSE_PUBKEY:-xCpO6iqD-x1h5muNLIr9OnVetWjGLh8cKGPvVcCoz6k}
+      FLEET_INSTALL_SECRET: ${FLEET_INSTALL_SECRET}
+      FLEET_LISTEN: ":7443"
+      FLEET_HTTP_LISTEN: ":7444"     # browser terminal WebSocket, reached through caddy
+      FLEET_RETENTION_RECORDING_DAYS: ${FLEET_RETENTION_RECORDING_DAYS:-90}
+      FLEET_RETENTION_SITE_CHECK_DAYS: ${FLEET_RETENTION_SITE_CHECK_DAYS:-7}
+      FLEET_INSECURE: "1"            # TLS is terminated by caddy; this hop never leaves the host
+      FLEET_GATEWAY_ID: ${FLEET_GATEWAY_ID:-office}
+      FLEET_HEARTBEAT_S: ${FLEET_HEARTBEAT_S:-15}
+      FLEET_METRICS_S: ${FLEET_METRICS_S:-60}
+      FLEET_RETENTION_RAW_DAYS: ${FLEET_RETENTION_RAW_DAYS:-14}
+      FLEET_RETENTION_HOURLY_DAYS: ${FLEET_RETENTION_HOURLY_DAYS:-400}
+      FLEET_RETENTION_EVENT_DAYS: ${FLEET_RETENTION_EVENT_DAYS:-365}
+      FLEET_LOGS_URL: http://victorialogs:9428   # empty = agents don't ship logs
+      FLEET_GATEWAY_URL: http://gateway:7444     # how another gateway reaches this one (terminal relay)
+    depends_on:
+      panel: { condition: service_healthy }   # panel runs the migrations
+      victorialogs: { condition: service_started }   # the gateway buffers while it starts
+    networks: [backend, edge]
+    logging: *logging
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.54.0
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/vlogs
+      - -httpListenAddr=:9428
+      - -retentionPeriod=${FLEET_RETENTION_LOG_DAYS:-30}d
+      # Oldest days are dropped first once logs use this much disk.
+      - -retention.maxDiskSpaceUsageBytes=${FLEET_LOGS_MAX_DISK:-20GiB}
+      - -search.maxQueryDuration=60s
+      # A fixed cache budget: in a container (and in LXC) the percentage is
+      # taken of the whole host's memory, not the container's.
+      - -memory.allowedBytes=${FLEET_LOGS_MEMORY:-1GiB}
+    volumes:
+      - vlogs:/vlogs
+    # No healthcheck: the image has no shell or wget. Nothing waits on it
+    # (the gateway buffers while it starts); `fleet:logs` reports it down.
+    networks: [backend]
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      FLEET_DOMAIN: ${FLEET_DOMAIN:?}
+      CADDY_TLS: ${CADDY_TLS:?an email for Let's Encrypt, or internal}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [panel, gateway]
+    networks: [edge]
+    logging: *logging
+
+networks:
+  backend:
+    internal: true   # postgres has no route to the internet
+  edge: {}
+
+volumes:
+  pgdata:
+  panel-storage:
+  caddy-data:
+  caddy-config:
+  vlogs:

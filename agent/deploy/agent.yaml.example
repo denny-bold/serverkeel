@@ -1,0 +1,28 @@
+# /etc/fleet-agent/agent.yaml — written by `fleet-agent enroll`, safe to edit.
+
+# Gateway gRPC endpoint (TLS). Over Tailscale use the tailnet name.
+gateway: fleet.example.com:443
+
+# Private CA for the gateway cert (leave empty for public certs).
+# ca_file: /etc/fleet-agent/ca.pem
+# server_name: fleet.example.com
+
+state_dir: /var/lib/fleet-agent    # identity.json lives here (0600)
+heartbeat_interval_s: 15           # gateway's Welcome overrides this
+max_concurrent_commands: 8
+log_level: info                    # debug | info | warn | error
+
+# Proxmox VE: let the panel install the agent inside this node's guests
+# (pct exec for containers, the QEMU guest agent for VMs). Default true.
+# guest_install: true
+
+# Virtualizor: a master lists every VPS with its own admin key from
+# /usr/local/virtualizor/universal.php. Set these only on a slave that should
+# list the whole cluster, or to use a different API pair.
+# virtualizor_url: https://master.example.com:4085
+# virtualizor_key: ...
+# virtualizor_pass: ...
+
+# Development only — never in production:
+# dev_mode: true
+# insecure: true

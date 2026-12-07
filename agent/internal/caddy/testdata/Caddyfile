@@ -1,0 +1,28 @@
+{
+	admin localhost:2099
+}
+(common) {
+	encode gzip
+}
+example.com, www.example.com {
+	import common
+	reverse_proxy 127.0.0.1:8080 127.0.0.1:8081
+}
+app.test {
+	tls internal
+	reverse_proxy /api/* localhost:9000
+	file_server {
+		root /srv/app
+	}
+}
+http://plain.test {
+	respond "hi"
+}
+*.wild.test {
+	tls internal
+	redir https://example.com{uri}
+}
+:8088 {
+	root * /var/www
+	file_server
+}

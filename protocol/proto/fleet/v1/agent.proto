@@ -1,0 +1,353 @@
+// Fleet Console agent <-> gateway protocol.
+//
+// The agent always dials OUT to the gateway (works behind NAT, no inbound
+// ports). Two RPCs:
+//
+//   Enroll   one-time. Agent presents a panel-minted enrollment token plus its
+//            freshly generated ed25519 public key. Gateway answers with an
+//            agent_id and the panel's license key, which the agent verifies
+//            against the public key compiled into the binary.
+//
+//   Connect  long-lived bidirectional stream. Auth is per-connection gRPC
+//            metadata signed with the agent's ed25519 key (see AUTH below).
+//            The agent streams heartbeats, command output and results; the
+//            gateway streams commands.
+//
+// AUTH metadata on Connect (all lowercase keys):
+//   x-fleet-agent-id   agent_id from Enroll
+//   x-fleet-ts         unix seconds
+//   x-fleet-nonce      16 random bytes, base64url (no padding)
+//   x-fleet-sig        base64url(ed25519.Sign(priv,
+//                        "fleet-connect|" + agent_id + "|" + ts + "|" + nonce))
+// Gateway rejects |now - ts| > 300s and replayed nonces.
+
+syntax = "proto3";
+
+package fleet.v1;
+
+option go_package = "github.com/denny-bold/fleet-console/protocol/gen/fleetv1;fleetv1";
+
+service AgentGateway {
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+  rpc Connect(stream AgentMessage) returns (stream PanelMessage);
+}
+
+// ---------------------------------------------------------------- enrollment
+
+message EnrollRequest {
+  // Panel-minted, single-use, short-lived. Format:
+  //   "fe1." b64url(payloadJSON) "." b64url(HMAC-SHA256(enrollSecret,
+  //                                   "fleet-enroll-token|" + b64url(payload)))
+  // enrollSecret = HKDF(installSecret, licenseSignature, "fleet-agent-enroll").
+  // A removed or forged license changes enrollSecret, so no token validates.
+  string token = 1;
+  bytes agent_public_key = 2; // 32-byte ed25519
+  HostInfo host = 3;
+  string agent_version = 4;
+}
+
+message EnrollResponse {
+  string agent_id = 1;
+  string license_key = 2; // panel's license; agent verifies the signature
+  uint32 heartbeat_interval_s = 3;
+}
+
+message HostInfo {
+  string hostname = 1;
+  string os = 2;          // runtime.GOOS
+  string arch = 3;        // runtime.GOARCH
+  string os_pretty = 4;   // /etc/os-release PRETTY_NAME
+  string kernel = 5;
+  string machine_id = 6;  // /etc/machine-id when present
+}
+
+// ---------------------------------------------------------------- stream
+
+message AgentMessage {
+  oneof body {
+    Heartbeat heartbeat = 1;
+    CommandOutput output = 2;
+    CommandResult result = 3;
+    MetricsBatch metrics = 4;
+    EventsBatch events = 5;
+    TerminalOutput terminal_output = 6;
+    TerminalClosed terminal_closed = 7;
+    SitesReport sites = 8;
+    SiteChecks site_checks = 9;
+    LogsBatch logs = 10;
+  }
+}
+
+message PanelMessage {
+  oneof body {
+    Welcome welcome = 1;
+    Command command = 2;
+    Cancel cancel = 3;
+    TerminalOpen terminal_open = 4;
+    TerminalInput terminal_input = 5;
+    TerminalResize terminal_resize = 6;
+    TerminalClose terminal_close = 7;
+  }
+}
+
+// First message the gateway sends after accepting a Connect.
+message Welcome {
+  int64 server_time_unix = 1;
+  uint32 heartbeat_interval_s = 2;
+  uint32 metrics_interval_s = 3;  // 0 = agent default (60)
+  bool logs_enabled = 4;          // the gateway stores logs (VictoriaLogs); agents ship only then
+}
+
+message Heartbeat {
+  uint64 seq = 1;
+  int64 sent_at_unix_ms = 2;
+  string agent_version = 3;
+  uint64 uptime_s = 4;
+  double load1 = 5;
+  double load5 = 6;
+  double load15 = 7;
+  uint64 mem_total_bytes = 8;
+  uint64 mem_available_bytes = 9;
+  uint32 running_commands = 10;
+  repeated string addresses = 11; // host IPs (no loopback/link-local/container bridges), for DNS matching
+}
+
+message Command {
+  string id = 1;                  // gateway-assigned, unique per command
+  string kind = 2;                // "ping", "sysinfo", "exec", "terminal.open", ...
+  map<string, string> args = 3;
+  uint32 timeout_s = 4;           // 0 = agent default
+}
+
+message Cancel {
+  string id = 1;
+}
+
+message CommandOutput {
+  enum Stream {
+    STREAM_UNSPECIFIED = 0;
+    STREAM_STDOUT = 1;
+    STREAM_STDERR = 2;
+  }
+  string id = 1;
+  Stream stream = 2;
+  bytes data = 3;
+}
+
+message CommandResult {
+  string id = 1;
+  bool ok = 2;
+  int32 exit_code = 3;
+  string error = 4;               // machine-readable code, e.g. "not_implemented"
+  map<string, string> data = 5;
+  int64 duration_ms = 6;
+}
+
+// ---------------------------------------------------------------- metrics
+
+// One point per interval (default 60s). Rates and CPU are averages over the
+// interval. Points queued while disconnected are sent in one batch on
+// reconnect, so short outages leave no gaps.
+message MetricsBatch {
+  repeated MetricPoint points = 1;
+}
+
+message MetricPoint {
+  int64 ts_unix = 1;              // end of the interval
+  uint32 interval_s = 2;
+  double cpu_pct = 3;             // 0-100, all cores
+  double iowait_pct = 4;
+  double load1 = 5;
+  double load5 = 6;
+  double load15 = 7;
+  uint64 mem_total_bytes = 8;
+  uint64 mem_used_bytes = 9;      // total - available
+  uint64 swap_total_bytes = 10;
+  uint64 swap_used_bytes = 11;
+  double net_rx_bps = 12;         // bytes/s, all non-loopback interfaces
+  double net_tx_bps = 13;
+  double disk_read_bps = 14;      // bytes/s, physical block devices
+  double disk_write_bps = 15;
+  uint32 procs = 16;
+  uint64 uptime_s = 17;
+  repeated DiskUsage disks = 18;
+  uint32 cpu_count = 19;
+  repeated Peer peers = 20;       // established TCP connections at the end of the interval
+}
+
+// Established TCP connections, grouped. Inbound: remote ip -> a local
+// listening port (port = local port). Outbound: local -> remote ip:port.
+// The busiest remote addresses are listed one by one; the rest of each
+// direction is folded into ip "*" per port. Loopback is left out.
+message Peer {
+  string ip = 1;
+  uint32 port = 2;
+  uint32 conns = 3;
+  bool inbound = 4;
+}
+
+message DiskUsage {
+  string mount = 1;
+  string fstype = 2;
+  uint64 total_bytes = 3;
+  uint64 used_bytes = 4;
+  double inodes_used_pct = 5;
+}
+
+// ---------------------------------------------------------------- events
+
+// Things that happened on the host, detected by the agent: boots, logins,
+// failed services, package changes, threshold crossings. uid is stable so a
+// re-sent event is stored once.
+message EventsBatch {
+  repeated AgentEvent events = 1;
+}
+
+message AgentEvent {
+  string uid = 1;
+  int64 ts_unix = 2;
+  string type = 3;                // boot, login, unit_failed, unit_recovered, package, disk_high, disk_ok
+  string severity = 4;            // info, warning, critical
+  string summary = 5;             // one human line
+  map<string, string> data = 6;
+}
+
+// ---------------------------------------------------------------- terminal
+
+// Interactive shell on the host, multiplexed over the Connect stream. The
+// gateway opens it after the panel authorized the user (role + 2FA) and
+// issued a one-time ticket; the gateway records the output for replay.
+message TerminalOpen {
+  string session_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  string opened_by = 4;           // panel user, for the agent's log
+  // Set to open a Proxmox guest's console on this host (qm terminal for a VM
+  // with a serial port, pct console for a container) instead of a login
+  // shell. Older agents ignore the field, so the panel only offers guest
+  // consoles to agents that support them.
+  GuestTarget guest = 5;
+  // Set to open a shell inside a Docker container on this host (docker exec).
+  // Older agents ignore the field, so the panel only offers container shells
+  // to agents that support them.
+  ContainerTarget container = 6;
+}
+
+message GuestTarget {
+  string kind = 1;                // "qemu" | "lxc"
+  uint32 vmid = 2;
+}
+
+message ContainerTarget {
+  string id = 1;                  // container id or name
+  string user = 2;                // empty = the image's user
+}
+
+message TerminalInput {
+  string session_id = 1;
+  bytes data = 2;
+}
+
+message TerminalResize {
+  string session_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+message TerminalClose {
+  string session_id = 1;
+}
+
+message TerminalOutput {
+  string session_id = 1;
+  bytes data = 2;
+}
+
+// Sent once when the shell exits or could not start.
+message TerminalClosed {
+  string session_id = 1;
+  int32 exit_code = 2;
+  string error = 3;               // "", "terminal_disabled", "too_many_terminals", "idle_timeout", "start_failed",
+                                  // guest consoles: "guest_console_disabled", "guest_not_found", "no_serial_port", "not_proxmox"
+}
+
+// ---------------------------------------------------------------- sites
+
+// Web servers the agent found on the host (Caddy, FrankenPHP; on the host or
+// in Docker containers) and the sites their configs serve. Sent after
+// connecting, every few minutes and right after a config change. A report is
+// complete: sites missing from it are gone.
+message SitesReport {
+  int64 scanned_at_unix = 1;
+  repeated WebServer servers = 2;
+  repeated Site sites = 3;
+}
+
+message WebServer {
+  string id = 1;              // stable: "host:/etc/caddy/Caddyfile", "docker:edge-caddy"
+  string kind = 2;            // host | docker
+  string software = 3;        // caddy | frankenphp
+  string version = 4;
+  string config_path = 5;     // as the web server sees it
+  string adapter = 6;         // caddyfile | json | ...
+  bool editable = 7;          // the agent can read, validate, write and reload it
+  string not_editable_reason = 8;
+  string unit = 9;            // systemd unit or container name, for display
+  string error = 10;          // why the config could not be read/adapted
+}
+
+message Site {
+  string server_id = 1;       // WebServer.id
+  string host = 2;            // example.com, *.example.com, or ":8080" for a bare port
+  string group = 3;           // all hosts of the same site block, "a.com, www.a.com"
+  uint32 port = 4;
+  string tls = 5;             // auto | internal | custom | off
+  repeated string upstreams = 6;  // reverse_proxy dial addresses
+  repeated string handlers = 7;   // reverse_proxy, file_server, php_fastcgi, redirect, respond, ...
+  string root = 8;            // file_server root, if any
+  string redirect_to = 9;
+}
+
+// Results of the per-minute health check of each concrete host, made by the
+// agent against the local web server (SNI + Host header), so it shows what
+// Caddy serves regardless of DNS or a CDN in front.
+message SiteChecks {
+  repeated SiteCheck checks = 1;
+}
+
+message SiteCheck {
+  string server_id = 1;
+  string host = 2;
+  int64 ts_unix = 3;
+  bool ok = 4;                // answered with a status below 500
+  uint32 status_code = 5;
+  uint32 latency_ms = 6;
+  string error = 7;           // connect_failed, tls_failed, timeout, http_5xx, ...
+  int64 cert_not_after_unix = 8;
+  string cert_issuer = 9;
+  bool cert_trusted = 10;     // chains to the system roots and matches the host
+}
+
+// ---------------------------------------------------------------- logs
+//
+// The agent tails the systemd journal, web server and site log files, and
+// Docker container logs, and ships the lines in batches. The gateway adds
+// the server's identity and writes them to VictoriaLogs. Readers run only
+// while the stream is up; read positions (journal cursor, file offsets)
+// move on once a batch is handed to the stream. A rate limit slows reading
+// down instead of dropping lines. What the agent skips after a long
+// disconnect is reported as a line of its own, source "agent".
+
+message LogsBatch {
+  repeated LogRecord records = 1;
+}
+
+message LogRecord {
+  int64 ts_unix_ns = 1;
+  string source = 2;              // journal | file | docker | agent
+  string unit = 3;                // systemd unit, file path, or container name
+  string ident = 4;               // SYSLOG_IDENTIFIER / process name
+  uint32 priority = 5;            // syslog 0 (emerg) .. 7 (debug)
+  string message = 6;
+  map<string, string> fields = 7; // pid, image, site, ...
+}

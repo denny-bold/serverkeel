@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Docs
+    url: https://serverkeel.com/docs
+    about: Install, upgrade and every feature, step by step.
+  - name: Security report
+    url: https://github.com/denny-bold/serverkeel/blob/main/SECURITY.md
+    about: Please report security problems by email, not in an issue.
+  - name: Sales and licensing
+    url: https://store.serverkeel.com/pricing
+    about: Plans, prices and license keys.

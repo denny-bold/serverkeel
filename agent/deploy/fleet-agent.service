@@ -1,0 +1,25 @@
+[Unit]
+Description=Fleet Console agent
+Documentation=https://github.com/denny-bold/fleet-console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fleet-agent run --config /etc/fleet-agent/agent.yaml
+Restart=always
+RestartSec=5
+# Runs as root for now: later blocks (terminal, discovery, Caddy apply) need it.
+# Hardening that doesn't break those:
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+StateDirectory=fleet-agent
+StateDirectoryMode=0700
+ConfigurationDirectory=fleet-agent
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

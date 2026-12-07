@@ -1,0 +1,5 @@
+{"data":{"versions":[
+ {"account":"shopco","vhost":"addon.example.net","version":"ea-php74","main_domain":0},
+ {"account":"shopco","vhost":"shop.example.com","version":"ea-php82","main_domain":1},
+ {"account":"oldblog","vhost":"blog.example.org","version":"alt-php56","main_domain":1}
+]},"metadata":{"result":1,"reason":"OK"}}

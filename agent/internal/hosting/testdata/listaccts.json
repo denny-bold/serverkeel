@@ -1,0 +1,4 @@
+{"data":{"acct":[
+ {"user":"shopco","domain":"shop.example.com","owner":"root","plan":"Business 10GB","diskused":"1.5G","disklimit":"10240M","suspended":0,"ip":"203.0.113.20","email":"ops@shop.example.com","partition":"home","unix_startdate":"1700000000"},
+ {"user":"oldblog","domain":"blog.example.org","owner":"resell1","plan":"Starter","diskused":"14M","disklimit":"unlimited","suspended":1,"ip":"203.0.113.20","email":"","partition":"home2","unix_startdate":1650000000}
+]},"metadata":{"command":"listaccts","reason":"OK","result":1,"version":1}}

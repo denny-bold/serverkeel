@@ -1,0 +1,74 @@
+# Edge proxy. CADDY_TLS = an email (Let's Encrypt; needs public DNS + port 80/443)
+# or "internal" (Caddy's own CA — for LAN/Tailscale; servers must trust it).
+{
+	skip_install_trust
+	# Certificates for clients' status domains, only for names the panel
+	# confirms belong to a published status page.
+	on_demand_tls {
+		ask http://panel:8080/status-domain-check
+	}
+}
+
+{$FLEET_DOMAIN} {
+	tls {$CADDY_TLS}
+
+	# Agents: gRPC over HTTP/2 -> gateway (plaintext h2c inside the stack).
+	# No compression/buffering here: streams must flow frame by frame.
+	# FLEET_GATEWAYS_* list more gateways (docker-compose.ha.yml); a gateway
+	# that stops answering is skipped for 30 s.
+	@grpc protocol grpc
+	handle @grpc {
+		reverse_proxy {$FLEET_GATEWAYS_GRPC:h2c://gateway:7443} {
+			flush_interval -1
+			lb_policy least_conn
+			fail_duration 30s
+		}
+	}
+
+	# Browser terminal: WebSocket -> gateway's HTTP port. No compression; the
+	# gateway checks the single-use link and that Origin matches this host.
+	# Any gateway will do: one without the agent relays to the one with it.
+	handle /ws/terminal {
+		reverse_proxy {$FLEET_GATEWAYS_HTTP:gateway:7444} {
+			lb_policy round_robin
+			fail_duration 30s
+		}
+	}
+
+	# The AI gateway: answers can stream for minutes; never compressed or buffered.
+	handle /ai/* {
+		reverse_proxy panel:8080 {
+			flush_interval -1
+		}
+	}
+
+	# MCP for Claude: JSON or a stream, passed through unbuffered.
+	handle /mcp {
+		reverse_proxy panel:8080 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		header {
+			Strict-Transport-Security "max-age=31536000"
+			X-Content-Type-Options nosniff
+			X-Frame-Options SAMEORIGIN
+			Referrer-Policy strict-origin-when-cross-origin
+			-Server
+		}
+		reverse_proxy panel:8080
+	}
+}
+
+# Clients' status domains (status.client.com, a CNAME to FLEET_DOMAIN). The
+# panel serves only that status page there; every other path is 404.
+https:// {
+	tls {$CADDY_TLS} {
+		on_demand
+	}
+	encode zstd gzip
+	header -Server
+	reverse_proxy panel:8080
+}
