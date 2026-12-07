@@ -34,6 +34,16 @@ command -v openssl >/dev/null || die "openssl is required"
 if [ -f .env ] && [ "$FORCE" -eq 0 ]; then die ".env already exists — this install is set up. (--force regenerates secrets and breaks existing data!)"; fi
 
 ask FLEET_DOMAIN "Panel domain (DNS must point here, e.g. fleet.example.com)"
+# A bare IP address doesn't work: clients send no server name (SNI) for an IP,
+# so Caddy can't pick the certificate and every HTTPS and agent connection fails.
+# <ip>.sslip.io resolves to that IP from anywhere, so it works on a LAN too.
+if [[ "$FLEET_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$FLEET_DOMAIN" == *:* ]]; then
+  ALT="${FLEET_DOMAIN//:/-}.sslip.io"
+  [ "$YES" -eq 1 ] && die "FLEET_DOMAIN must be a name, not an IP address. Use a DNS name, or $ALT (resolves to $FLEET_DOMAIN)."
+  read -r -p "An IP address can't be used (no TLS server name). Use $ALT instead? [Y/n] " yn </dev/tty
+  case "${yn:-y}" in [Yy]*) FLEET_DOMAIN="$ALT" ;; *) die "Use a DNS name that points at this box." ;; esac
+  say "using $FLEET_DOMAIN"
+fi
 ask CADDY_TLS "Email for Let's Encrypt, or 'internal' for a private CA" internal
 ask HTTPS_PORT "HTTPS port" 443
 # No key = the Free edition (1 server, the everyday tools). A key can be pasted later in Settings › License.
@@ -99,9 +109,8 @@ cat <<EOF
   Agents connect to:    $FLEET_DOMAIN:$HTTPS_PORT
 
   Next:
-    1. Import an agent release:  docker compose cp fleet-agent-X.Y.Z.tar.gz panel:/tmp/ &&
-                                 docker compose exec panel php artisan fleet:agent-import /tmp/fleet-agent-X.Y.Z.tar.gz
-       (or Agent releases -> Import release in the panel)
+    1. Agent release: downloaded on its own at the first license check-in (a few
+       minutes). Offline installs: Agent releases -> Import release in the panel.
     2. Servers -> Add server, run the command on each box.
     3. Schedule backups:  crontab -e  ->  15 3 * * * $(pwd)/backup.sh >> $(pwd)/backups/backup.log 2>&1
 EOF

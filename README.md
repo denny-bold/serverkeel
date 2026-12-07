@@ -40,7 +40,8 @@ Everything unlocks right away; nothing is reinstalled and nothing is lost.
 ## Install
 
 You need a Linux box with Docker Engine and Compose v2, about 2 GB of RAM, and a DNS name pointing at it
-(ports 80 and 443 open for Let's Encrypt), or a LAN/Tailscale address with the built-in private CA.
+(ports 80 and 443 open for Let's Encrypt). On a LAN, use the built-in private CA with a name, not a bare IP:
+`10.0.0.5.sslip.io` resolves to `10.0.0.5` and works out of the box, and so does a Tailscale MagicDNS name.
 
 ```bash
 git clone https://github.com/denny-bold/serverkeel.git
