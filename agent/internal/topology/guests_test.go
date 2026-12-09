@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -37,10 +38,14 @@ func pveTree(t *testing.T) string {
 
 func TestProxmoxGuestDetails(t *testing.T) {
 	var calls []string
+	var callsMu sync.Mutex
 	s := &Scanner{Root: pveTree(t),
 		Pvesh: func(context.Context) ([]byte, error) { return []byte(pveResources), nil },
 		Exec: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			// The scanner runs guest lookups concurrently.
+			callsMu.Lock()
 			calls = append(calls, name+" "+strings.Join(args, " "))
+			callsMu.Unlock()
 			switch {
 			case name == "qm" && args[2] == "300":
 				return []byte(qmInterfaces), nil

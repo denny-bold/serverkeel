@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"errors"
+	"google.golang.org/grpc"
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -33,7 +35,9 @@ const (
 	maxBackoff = 60 * time.Second
 	// A session that lived this long resets the backoff.
 	healthySession = 30 * time.Second
-	sendBuffer     = 256
+	// Failed sessions in a row on one address before its connection is re-created.
+	redialAfter = 3
+	sendBuffer  = 256
 )
 
 // Agent keeps one Connect stream open to the gateway, forever, with backoff.
@@ -116,16 +120,36 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	// One lazy connection per console address (two nodes, or two gateways).
+	// A connection is re-created after redialAfter failed sessions in a row,
+	// so DNS changes (and a proxy edge holding the TCP connection open) are
+	// picked up without restarting the agent.
 	addrs := a.cfg.Addresses()
+	conns := make([]*grpc.ClientConn, len(addrs))
 	clients := make([]fleetv1.AgentGatewayClient, len(addrs))
-	for i, addr := range addrs {
-		conn, err := dialAddr(a.cfg, addr)
+	fails := make([]int, len(addrs))
+	open := func(i int) error {
+		conn, err := dialAddr(a.cfg, addrs[i])
 		if err != nil {
 			return err
 		}
-		defer conn.Close()
-		clients[i] = fleetv1.NewAgentGatewayClient(conn)
+		if conns[i] != nil {
+			_ = conns[i].Close()
+		}
+		conns[i], clients[i] = conn, fleetv1.NewAgentGatewayClient(conn)
+		return nil
 	}
+	for i := range addrs {
+		if err := open(i); err != nil {
+			return err
+		}
+	}
+	defer func() {
+		for _, c := range conns {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
 
 	backoff := minBackoff
 	cur, tried := 0, 0 // the address in use; how many failed in a row
@@ -135,12 +159,19 @@ func (a *Agent) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if s, ok := status.FromError(err); ok && s.Code() == codes.PermissionDenied {
-			a.log.Error("gateway rejected this agent; re-enroll required", "err", s.Message())
+		if rejectedByGateway(err) {
+			a.log.Error("gateway rejected this agent; re-enroll required", "err", err)
 			return err
 		}
 		if time.Since(start) > healthySession {
 			backoff, tried = minBackoff, 0
+			fails[cur] = 0
+		} else if fails[cur]++; fails[cur] >= redialAfter {
+			a.log.Warn("re-dialing gateway address", "addr", addrs[cur], "failed_sessions", fails[cur])
+			if derr := open(cur); derr != nil {
+				a.log.Error("re-dial failed", "addr", addrs[cur], "err", derr)
+			}
+			fails[cur] = 0
 		}
 		if len(addrs) > 1 {
 			// Try the console's other address straight away; back off only
@@ -414,4 +445,16 @@ func secs(v uint32, def uint32) time.Duration {
 func jitter(d time.Duration) time.Duration {
 	f := 0.8 + 0.4*rand.Float64()
 	return time.Duration(float64(d) * f)
+}
+
+// rejectedByGateway reports a permanent auth failure from the gateway itself.
+// grpc-go also maps a plain HTTP 403 (for example a proxy such as Cloudflare
+// in front of the gateway) to PermissionDenied; that is a network problem,
+// not a revoked agent, so it must not stop the agent.
+func rejectedByGateway(err error) bool {
+	s, ok := status.FromError(err)
+	if !ok || s.Code() != codes.PermissionDenied {
+		return false
+	}
+	return !strings.HasPrefix(s.Message(), "unexpected HTTP status code")
 }
